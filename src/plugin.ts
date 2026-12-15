@@ -1072,6 +1072,133 @@ function browse(req: Req, body: any): Res {
   return page(childrenOf(req, parentId), body);
 }
 
+// ---------- live search ----------
+//
+// Ether calls /search on a viewer's search of three or more characters and
+// stores what comes back. Its local search already finds titles, so this
+// mostly answers what a title search can't: the plugin's own ids, "arc 12
+// episode 3", and onepace.net links. Items are built exactly as a sync
+// builds them, so a search never stores a different copy of an item.
+
+/** What a query names directly: the show, an arc, an episode, or a onepace.net anchor. */
+export type SearchTarget =
+  | { show: true }
+  | { arc: number; episode?: number }
+  | { slug: string; episode?: number };
+
+/** onepace.net's anchor for a title: "Buggy's Crew" is "buggys-crew". */
+export function slugOf(title: string): string {
+  return title
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Reads a query that names an item: the plugin's ids (`one-pace`, `arc-12`,
+ * `ep-12-3`), "arc 12" / "arc 12 episode 3" (also "ep 3", "e3"), and
+ * onepace.net watch links, whose anchor is the arc's name with an optional
+ * two-digit episode (`#arlong-park-03`), or a special's own name.
+ */
+export function parseSearchTarget(query: string): SearchTarget | undefined {
+  const q = query.trim();
+  if (!q) return undefined;
+  if (/^one-pace$/i.test(q)) return { show: true };
+  let m = /^arc-(\d{1,3})$/i.exec(q);
+  if (m) return { arc: Number(m[1]) };
+  m = /^ep-(\d{1,3})-(\d{1,4})$/i.exec(q);
+  if (m) return { arc: Number(m[1]), episode: Number(m[2]) };
+  m = /^arc\s*#?\s*(\d{1,3})(?:\s*[,:\-–]?\s*(?:episode|ep|e)\.?\s*#?\s*(\d{1,4}))?$/i.exec(q);
+  if (m) return m[2] ? { arc: Number(m[1]), episode: Number(m[2]) } : { arc: Number(m[1]) };
+  m = /^(?:https?:\/\/)?(?:www\.)?onepace\.net(?:[/?#]\S*)?$/i.exec(q);
+  if (m) {
+    const hash = q.indexOf("#");
+    let anchor = hash >= 0 ? q.slice(hash + 1) : "";
+    try {
+      anchor = decodeURIComponent(anchor);
+    } catch {
+      /* keep it as typed */
+    }
+    anchor = anchor.trim().toLowerCase();
+    // A link with no anchor is the show itself.
+    if (!anchor) return { show: true };
+    if (!/^[a-z0-9][a-z0-9.-]*$/.test(anchor)) return undefined;
+    const ep = /^(.+)-(\d{1,3})(\.\d+)?$/.exec(anchor);
+    if (!ep) return { slug: anchor };
+    // A half episode ("loguetown-01.5") has no number of its own here: its arc.
+    return ep[3] ? { slug: ep[1] } : { slug: ep[1], episode: Number(ep[2]) };
+  }
+  return undefined;
+}
+
+/** Folds text for matching: lower case, no accents, words split on anything else. */
+function searchWords(s: string): string[] {
+  return s
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Every query word starts a word of the title. */
+function titleMatches(title: string, query: string[]): boolean {
+  const words = searchWords(title);
+  return query.length > 0 && query.every((q) => words.some((w) => w.startsWith(q)));
+}
+
+/** The listed items a query names directly, parents first. */
+function targetItems(req: Req, target: SearchTarget): Record<string, any>[] {
+  if ("show" in target) return [childrenOf(req, "")[0]];
+  const arcs = listedArcs(req, loadShow());
+  if ("slug" in target) {
+    const arc = arcs.find((x) => slugOf(x.arc.title) === target.slug);
+    if (arc) return targetItems(req, { arc: arc.arc.arc, episode: target.episode });
+    // A special's anchor is its own name, which may end in a number, so it
+    // is read back whole when no arc has the name before the number.
+    const whole = target.episode === undefined ? target.slug : `${target.slug}-${String(target.episode).padStart(2, "0")}`;
+    for (const x of arcs) {
+      const e = listedEpisodes(req, x.arc.arc).find((ep) => slugOf(ep.title) === whole);
+      if (e) return arcEpisodeItems(req, x.arc.arc, [e]);
+    }
+    return [];
+  }
+  const arc = arcs.find((x) => x.arc.arc === target.arc);
+  if (!arc) return [];
+  if (target.episode === undefined) return [arcItem(arc.arc, arc.count, postersFor(req))];
+  const e = listedEpisodes(req, target.arc).find((x) => x.episode === target.episode);
+  // An episode that isn't listed still finds its arc.
+  return e ? arcEpisodeItems(req, target.arc, [e]) : [arcItem(arc.arc, arc.count, postersFor(req))];
+}
+
+/** Arcs, then episodes, whose titles hold every word of the query. */
+function titleItems(req: Req, query: string, limit: number): Record<string, any>[] {
+  const words = searchWords(query);
+  if (!words.length) return [];
+  const posters = postersFor(req);
+  const arcs = listedArcs(req, loadShow());
+  const out: Record<string, any>[] = arcs.filter((x) => titleMatches(x.arc.title, words)).map((x) => arcItem(x.arc, x.count, posters));
+  for (const x of arcs) {
+    if (out.length >= limit) break;
+    const hits = listedEpisodes(req, x.arc.arc).filter((e) => titleMatches(e.title, words));
+    if (hits.length) out.push(...arcEpisodeItems(req, x.arc.arc, hits.slice(0, limit - out.length)));
+  }
+  return out.slice(0, limit);
+}
+
+function search(req: Req, body: any): Res {
+  const query = text(body.query);
+  const limit = Math.max(1, Math.min(200, Number(body.limit) || 50));
+  const target = parseSearchTarget(query);
+  // A query that names an item answers with that item only; otherwise a title search.
+  const items = target ? targetItems(req, target) : titleItems(req, query, limit);
+  return ok({ items: items.slice(0, limit) });
+}
+
 // ---------- change feed ----------
 //
 // Ether's scheduled syncs ask /changes for what changed since a cursor, so a
@@ -1930,6 +2057,7 @@ export function handle(req: Req): Res {
 
     if (route === "browse") return browse(req, body);
     if (route === "changes") return changes(req, body);
+    if (route === "search") return search(req, body);
     if (route.startsWith("items/")) {
       const item = detail(req, decodeURIComponent(route.slice("items/".length)));
       return item ? ok(item) : fail(404, "not_found", "Item not found.");

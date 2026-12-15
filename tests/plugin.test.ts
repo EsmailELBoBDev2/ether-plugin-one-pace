@@ -84,7 +84,7 @@ function reset() {
   },
 };
 
-const { handle, setBundledData } = await import("../src/plugin.ts");
+const { handle, setBundledData, parseSearchTarget, slugOf } = await import("../src/plugin.ts");
 const fixtureBundled = () => setBundledData({ files: FIXTURE_FILES }, { posters: FIXTURE_POSTERS });
 const call = (path: string, body: unknown = {}) => handle({ method: "POST", path, body }) as { status: number; body: any };
 const browse = (body: unknown) => call("/ether/v1/kinds/onepace/browse", body);
@@ -359,6 +359,72 @@ test("item detail by id", () => {
   assert.equal(call("/ether/v1/kinds/onepace/items/arc-35").body.title, "Wano");
   assert.equal(call("/ether/v1/kinds/onepace/items/ep-1-4").body.title, "The First");
   assert.equal(call("/ether/v1/kinds/onepace/items/ep-9-9").status, 404);
+});
+
+// ---------- live search ----------
+
+const search = (query: string, limit?: number) => call("/ether/v1/kinds/onepace/search", { query, limit });
+const ids = (res: { body: any }) => res.body.items.map((i: any) => i.id);
+
+test("search queries that name an item are recognised", () => {
+  assert.deepEqual(parseSearchTarget("one-pace"), { show: true });
+  assert.deepEqual(parseSearchTarget(" ARC-12 "), { arc: 12 });
+  assert.deepEqual(parseSearchTarget("ep-12-3"), { arc: 12, episode: 3 });
+  assert.deepEqual(parseSearchTarget("arc 12"), { arc: 12 });
+  assert.deepEqual(parseSearchTarget("Arc #12"), { arc: 12 });
+  assert.deepEqual(parseSearchTarget("arc 12 episode 3"), { arc: 12, episode: 3 });
+  assert.deepEqual(parseSearchTarget("arc 12, ep 3"), { arc: 12, episode: 3 });
+  assert.deepEqual(parseSearchTarget("arc12 e3"), { arc: 12, episode: 3 });
+  assert.deepEqual(parseSearchTarget("https://onepace.net/en/watch#arlong-park-03"), { slug: "arlong-park", episode: 3 });
+  assert.deepEqual(parseSearchTarget("onepace.net/en/watch#Arlong-Park"), { slug: "arlong-park" });
+  assert.deepEqual(parseSearchTarget("https://www.onepace.net/es/watch#loguetown-01.5"), { slug: "loguetown" });
+  assert.deepEqual(parseSearchTarget("https://onepace.net/en/watch#one-piece-fan-letter"), { slug: "one-piece-fan-letter" });
+  assert.deepEqual(parseSearchTarget("https://onepace.net/en"), { show: true });
+  for (const q of ["", "romance dawn", "arc", "episode 3", "ep-12", "arc-12-3", "https://example.com/#arc-1", "onepace.network/x", "https://onepace.net/#<script>"]) {
+    assert.equal(parseSearchTarget(q), undefined, q);
+  }
+});
+
+test("onepace.net anchors are titles in lower case, joined by hyphens", () => {
+  assert.equal(slugOf("Arlong Park"), "arlong-park");
+  assert.equal(slugOf("The Adventures of Buggy's Crew"), "the-adventures-of-buggys-crew");
+  assert.equal(slugOf("The Trials of Koby-Meppo"), "the-trials-of-koby-meppo");
+  assert.equal(slugOf("If You Could Go Anywhere: The Adventures of the Straw Hats"), "if-you-could-go-anywhere-the-adventures-of-the-straw-hats");
+});
+
+test("search finds an item by its id, arc and episode number, or onepace.net link", () => {
+  assert.deepEqual(ids(search("one-pace")), ["one-pace"]);
+  assert.deepEqual(ids(search("arc-35")), ["arc-35"]);
+  assert.deepEqual(ids(search("ep-1-4")), ["ep-1-4"]);
+  assert.deepEqual(ids(search("arc 1 episode 2")), ["ep-1-2"]);
+  assert.deepEqual(ids(search("arc 0")), ["arc-0"]);
+  assert.deepEqual(ids(search("https://onepace.net/en/watch#romance-dawn-03")), ["ep-1-3"]);
+  assert.deepEqual(ids(search("https://onepace.net/en/watch#wano")), ["arc-35"]);
+  assert.deepEqual(ids(search("https://onepace.net/en/watch#one-piece-fan-letter")), ["ep-0-1"]);
+  // An episode that isn't there finds its arc; an arc that isn't there finds nothing.
+  assert.deepEqual(ids(search("ep-1-9")), ["arc-1"]);
+  assert.deepEqual(ids(search("arc-9")), []);
+  assert.deepEqual(ids(search("https://onepace.net/en/watch#skypiea-02")), []);
+});
+
+test("search answers with the items a sync stores", () => {
+  assert.deepEqual(search("ep-1-2").body.items[0], episode(1, 2));
+  assert.deepEqual(search("arc-1").body.items[0], browse({ parentId: "one-pace" }).body.items[1]);
+  assert.deepEqual(search("one-pace").body.items[0], browse({}).body.items[0]);
+});
+
+test("search by title finds arcs, then episodes", () => {
+  assert.deepEqual(ids(search("romance dawn")), ["arc-1", "ep-0-5", "ep-1-1"]);
+  assert.deepEqual(ids(search("straw hat")), ["ep-0-4", "ep-1-2"]);
+  assert.deepEqual(ids(search("WAPOL")), ["ep-0-2"]);
+  assert.deepEqual(ids(search("romance dawn", 2)), ["arc-1", "ep-0-5"]);
+  assert.deepEqual(ids(search("nothing like this")), []);
+});
+
+test("search leaves out hidden placeholder episodes", () => {
+  settings = { sources: "torrent", placeholders: "hide" };
+  assert.deepEqual(ids(search("otama")), []);
+  assert.deepEqual(ids(search("ep-35-64")), ["arc-35"]);
 });
 
 const HOUR = 60 * 60 * 1000;

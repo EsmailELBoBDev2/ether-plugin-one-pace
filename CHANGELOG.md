@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6
+
+### New
+
+- **Find an arc or episode by id or link.** Ether's search now also asks the plugin (live search), so a search for an item's id (`arc-12`, `ep-12-3`, `one-pace`), for `arc 12` or `arc 12 episode 3` (also `ep 3` or `e3`), or for a onepace.net watch link (`https://onepace.net/en/watch#arlong-park-03`, a special's link, or the site itself for the show) finds that item. Other searches match arc and episode titles, as Ether's own search already did. Results are the same items a sync stores.
+
 ## 1.0.5
 
 ### Changed
